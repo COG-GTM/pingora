@@ -222,6 +222,33 @@ pub enum H2Accept {
     Rejected,
 }
 
+// RFC 9110 section 8.6 and RFC 9112 section 6.3: a request with multiple
+// `content-length` fields, or a `content-length` value that is not 1*DIGIT,
+// has ambiguous body framing. RFC 9113 section 8.2.2 forbids
+// `transfer-encoding` in HTTP/2 (other than "trailers"). Forwarding any of
+// these verbatim to an HTTP/1.1 upstream is a request-smuggling vector, so
+// such requests must be rejected on ingest, mirroring the checks the HTTP/1
+// downstream path performs before framing.
+fn request_framing_error(req: &RequestHeader) -> Option<&'static str> {
+    let mut te = req.headers.get_all(header::TRANSFER_ENCODING).into_iter();
+    if let Some(value) = te.next() {
+        if te.next().is_some() || !value.as_bytes().eq_ignore_ascii_case(b"trailers") {
+            return Some("transfer-encoding is not allowed in HTTP/2");
+        }
+    }
+    let mut cls = req.headers.get_all(header::CONTENT_LENGTH).into_iter();
+    if let Some(first) = cls.next() {
+        if cls.next().is_some() {
+            return Some("multiple content-length headers");
+        }
+        let value = first.as_bytes();
+        if value.is_empty() || !value.iter().all(u8::is_ascii_digit) {
+            return Some("invalid content-length header value");
+        }
+    }
+    None
+}
+
 impl HttpSession {
     /// Create a new [`HttpSession`] from the HTTP/2 connection.
     /// This function returns a new HTTP/2 session when the provided HTTP/2 connection, `conn`,
@@ -264,6 +291,15 @@ impl HttpSession {
         // stream so sibling streams on the connection are unaffected.
         if request_target_has_forbidden_byte(request_header.raw_path()) {
             debug!("Rejecting H2 request: forbidden delimiter byte in request target");
+            send_response.send_reset(h2::Reason::PROTOCOL_ERROR);
+            return Ok(Some(H2Accept::Rejected));
+        }
+
+        // Reject requests with ambiguous or malformed body framing before they
+        // can be forwarded to an upstream. Reset only the offending stream so
+        // sibling streams on the connection are unaffected.
+        if let Some(reason) = request_framing_error(&request_header) {
+            debug!("Rejecting H2 request: {reason}");
             send_response.send_reset(h2::Reason::PROTOCOL_ERROR);
             return Ok(Some(H2Accept::Rejected));
         }
@@ -1157,5 +1193,101 @@ mod test {
             // ensure no panics
             assert!(handle.await.is_ok());
         }
+    }
+
+    fn framing_test_req() -> RequestHeader {
+        RequestHeader::build(Method::POST, b"https://www.example.com/", None).unwrap()
+    }
+
+    #[test]
+    fn test_request_framing_error() {
+        let req = framing_test_req();
+        assert!(request_framing_error(&req).is_none());
+
+        let mut req = framing_test_req();
+        req.append_header("content-length", "44").unwrap();
+        assert!(request_framing_error(&req).is_none());
+
+        // multiple content-length fields
+        let mut req = framing_test_req();
+        req.append_header("content-length", "0").unwrap();
+        req.append_header("content-length", "44").unwrap();
+        assert!(request_framing_error(&req).is_some());
+
+        // identical duplicates are still ambiguous for downstream parsers
+        let mut req = framing_test_req();
+        req.append_header("content-length", "44").unwrap();
+        req.append_header("content-length", "44").unwrap();
+        assert!(request_framing_error(&req).is_some());
+
+        // non 1*DIGIT values
+        for bad in ["", "-1", "1x", "0, 44", "+1", " 1"] {
+            let mut req = framing_test_req();
+            req.append_header("content-length", bad).unwrap();
+            assert!(request_framing_error(&req).is_some(), "accepted {bad:?}");
+        }
+
+        // transfer-encoding is forbidden in HTTP/2, except "trailers"
+        let mut req = framing_test_req();
+        req.append_header("transfer-encoding", "chunked").unwrap();
+        assert!(request_framing_error(&req).is_some());
+
+        let mut req = framing_test_req();
+        req.append_header("transfer-encoding", "trailers").unwrap();
+        assert!(request_framing_error(&req).is_none());
+
+        let mut req = framing_test_req();
+        req.append_header("transfer-encoding", "trailers").unwrap();
+        req.append_header("transfer-encoding", "chunked").unwrap();
+        assert!(request_framing_error(&req).is_some());
+    }
+
+    #[tokio::test]
+    async fn test_server_rejects_conflicting_content_length() {
+        let (client, server) = duplex(65536);
+
+        let client = tokio::spawn(async move {
+            let (h2, connection) = h2::client::handshake(client).await.unwrap();
+            tokio::spawn(async move {
+                let _ = connection.await;
+            });
+
+            let mut h2 = h2.ready().await.unwrap();
+
+            let mut request = Request::builder()
+                .method(Method::POST)
+                .uri("https://www.example.com/")
+                .body(())
+                .unwrap();
+            request
+                .headers_mut()
+                .append("content-length", HeaderValue::from_static("0"));
+            request
+                .headers_mut()
+                .append("content-length", HeaderValue::from_static("44"));
+
+            let (response, _) = h2.send_request(request, true).unwrap();
+            // The stream must be rejected (reset), not answered.
+            assert!(response.await.is_err());
+        });
+
+        let server = tokio::spawn(async move {
+            let mut connection = handshake(Box::new(server), None).await.unwrap();
+            let digest = Arc::new(Digest::default());
+            let accepted = timeout(
+                Duration::from_secs(1),
+                HttpSession::from_h2_conn(&mut connection, digest),
+            )
+            .await
+            .expect("from_h2_conn hung: the offending stream was not rejected")
+            .expect("from_h2_conn returned an error");
+            assert!(
+                matches!(accepted, Some(H2Accept::Rejected)),
+                "request with conflicting content-length was not rejected"
+            );
+        });
+
+        client.await.unwrap();
+        server.await.unwrap();
     }
 }
