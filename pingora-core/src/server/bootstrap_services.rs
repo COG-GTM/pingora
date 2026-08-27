@@ -13,7 +13,7 @@
 // limitations under the License.
 
 #[cfg(unix)]
-pub use super::transfer_fd::Fds;
+pub use super::transfer_fd::{Fds, UpgradeSockPeers};
 use async_trait::async_trait;
 use log::{debug, error, info};
 use parking_lot::Mutex;
@@ -62,6 +62,10 @@ pub struct Bootstrap {
     upgrade: bool,
 
     upgrade_sock: String,
+
+    /// Peers allowed to hand listening sockets to this process over the upgrade socket.
+    #[cfg(unix)]
+    upgrade_sock_peers: UpgradeSockPeers,
 
     execution_phase_watch: broadcast::Sender<ExecutionPhase>,
 
@@ -112,6 +116,8 @@ impl Bootstrap {
             test,
             upgrade,
             upgrade_sock,
+            #[cfg(unix)]
+            upgrade_sock_peers: UpgradeSockPeers::from_conf(conf),
             #[cfg(unix)]
             listen_fds: Arc::new(Mutex::new(Fds::new())),
             #[cfg(unix)]
@@ -231,7 +237,7 @@ impl Bootstrap {
         if upgrade {
             debug!("Trying to receive socks");
             let mut fds = Fds::new();
-            fds.get_from_sock(self.upgrade_sock.as_str())?;
+            fds.get_from_sock(self.upgrade_sock.as_str(), &self.upgrade_sock_peers)?;
             // Mutate through the existing Arc so all clones held by services see the update.
             *self.listen_fds.lock() = fds;
         }

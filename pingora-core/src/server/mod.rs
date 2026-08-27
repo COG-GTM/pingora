@@ -54,7 +54,7 @@ use crate::services::{
 use configuration::{Opt, ServerConf};
 use std::collections::HashMap;
 #[cfg(unix)]
-pub use transfer_fd::Fds;
+pub use transfer_fd::{Fds, UpgradeSockPeers};
 
 use pingora_error::{Error, ErrorType, Result};
 
@@ -287,7 +287,10 @@ impl Server {
                         false
                     } else {
                         info!("Trying to send socks");
-                        match fds.send_to_sock(self.configuration.as_ref().upgrade_sock.as_str()) {
+                        let peers = UpgradeSockPeers::from_conf(self.configuration.as_ref());
+                        match fds
+                            .send_to_sock(self.configuration.as_ref().upgrade_sock.as_str(), &peers)
+                        {
                             Ok(_) => {
                                 info!("listener sockets sent");
                             }

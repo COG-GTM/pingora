@@ -19,7 +19,7 @@ group: webusers
 | pid_file | The path to the pid file | string |
 | daemon | whether to run the server in the background | bool |
 | error_log | the path to error log output file. STDERR is used if not set | string |
-| upgrade_sock | the path to the upgrade socket. | string |
+| upgrade_sock | the path to the upgrade socket. See [Upgrade socket](#upgrade-socket) | string |
 | threads | number of threads per service | number |
 | user | the user the pingora server should be run under after daemonization | string |
 | group | the group the pingora server should be run under after daemonization | string |
@@ -43,6 +43,18 @@ group: webusers
 | daemon_wait_for_ready | When `true` and `daemon` is `true`, the parent process waits for the daemon to signal readiness (via `SIGUSR1`) before exiting. This causes systemd to delay sending `SIGQUIT` to the old process until the new instance is fully bootstrapped. Default: `false` | bool |
 | daemon_ready_timeout_seconds | How long (in seconds) the parent waits for the daemon to signal readiness when `daemon_wait_for_ready` is `true`. If the daemon does not signal in time the parent exits with a non-zero code, causing systemd to abort the reload. Default: `600` | number |
 | daemon_notify_timeout_seconds | How long (in seconds) the daemon retries sending `SIGUSR1` to the parent when the attempt fails with a permission error. This covers the brief window after the fork where the parent has not yet dropped its UID to match the daemon. Default: `60` | number |
+
+## Upgrade socket
+
+During a zero downtime upgrade the old process hands its listening sockets to the new one over
+the Unix socket at `upgrade_sock`. Both sides check the peer's uid (`SO_PEERCRED`) and only
+proceed when the peer runs as `root`, as the server's own user, or as the configured `user`. The
+socket is created with mode `0o600` (`0o660`, owned by `user`/`group`, when either is configured)
+and a socket file left behind by any other user is refused rather than reused.
+
+The default path (`/tmp/pingora_upgrade.sock`) lives in a world-writable directory, so a local
+user can still make an upgrade fail by squatting the path. Prefer a directory only the service
+user can write to, e.g. `/run/pingora/upgrade.sock`.
 
 ## Offload pools
 

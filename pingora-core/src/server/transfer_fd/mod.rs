@@ -21,16 +21,142 @@ use nix::sys::socket::{self, AddressFamily, Backlog, RecvMsg, SockFlag, SockType
 use nix::sys::stat;
 use nix::{Error, NixPath};
 use std::collections::HashMap;
+use std::ffi::CString;
 use std::io::Write;
 #[cfg(target_os = "linux")]
 use std::io::{IoSlice, IoSliceMut};
 #[cfg(target_os = "linux")]
-use std::os::fd::{AsRawFd, BorrowedFd};
+use std::os::fd::AsRawFd;
 use std::os::unix::io::RawFd;
 #[cfg(target_os = "linux")]
 use std::{thread, time};
 
+use crate::server::configuration::ServerConf;
+
 // Utilities to transfer file descriptors between sockets, e.g. during graceful upgrades.
+
+/// The peer identities allowed to take part in a listening socket transfer.
+///
+/// The upgrade socket hands over (and on the receiving side installs) the process's listening
+/// sockets, so an unauthenticated exchange lets any local user either steal the server's
+/// listeners or plant its own. Both sides authenticate their peer's uid via `SO_PEERCRED`
+/// against this set before trusting anything received over the socket.
+#[derive(Clone, Debug, PartialEq, Eq)]
+// the socket transfer itself is only implemented on Linux
+#[cfg_attr(not(target_os = "linux"), allow(dead_code))]
+pub struct UpgradeSockPeers {
+    /// uids allowed on either end of the transfer.
+    uids: Vec<libc::uid_t>,
+    /// Owner the upgrade socket file is given, so that a peer running as the service user can
+    /// still connect to a socket created by the (privileged) new process. When set, the socket is
+    /// created with mode `0o660`, otherwise `0o600`.
+    owner: Option<(libc::uid_t, libc::gid_t)>,
+}
+
+impl Default for UpgradeSockPeers {
+    /// Only this process's own uid, and root, may take part in the transfer.
+    fn default() -> Self {
+        let mut uids = vec![0, current_uid()];
+        uids.dedup();
+        UpgradeSockPeers { uids, owner: None }
+    }
+}
+
+impl UpgradeSockPeers {
+    /// Allow this process's uid, root and the configured service user (see [`ServerConf::user`])
+    /// and group (see [`ServerConf::group`]).
+    pub fn from_conf(conf: &ServerConf) -> Self {
+        let mut peers = Self::default();
+
+        let user = conf.user.as_deref().and_then(user_ids);
+        let group_gid = conf.group.as_deref().and_then(group_id);
+
+        if let Some((uid, user_gid)) = user {
+            if !peers.uids.contains(&uid) {
+                peers.uids.push(uid);
+            }
+            peers.owner = Some((uid, group_gid.unwrap_or(user_gid)));
+        } else if let Some(gid) = group_gid {
+            peers.owner = Some((current_uid(), gid));
+        }
+
+        peers
+    }
+
+    /// Whether `uid` is allowed to send or receive listening sockets.
+    #[cfg(target_os = "linux")]
+    fn allows(&self, uid: libc::uid_t) -> bool {
+        self.uids.contains(&uid)
+    }
+
+    /// The mode the upgrade socket is created with.
+    #[cfg(target_os = "linux")]
+    fn sock_mode(&self) -> libc::mode_t {
+        if self.owner.is_some() {
+            0o660
+        } else {
+            0o600
+        }
+    }
+}
+
+fn current_uid() -> libc::uid_t {
+    // SAFETY: `geteuid(2)` takes no arguments, cannot fail and only reads process credentials.
+    unsafe { libc::geteuid() }
+}
+
+/// Resolve a user name to its uid and primary gid.
+fn user_ids(user: &str) -> Option<(libc::uid_t, libc::gid_t)> {
+    let name = CString::new(user).ok()?;
+    // SAFETY: `name` is a valid C string. `getpwnam(3)` returns a pointer to a static buffer or
+    // null; the fields are read immediately and the pointer is not retained.
+    unsafe {
+        let passwd = libc::getpwnam(name.as_ptr());
+        if passwd.is_null() {
+            log::warn!("upgrade socket: user {user} not found, ignoring");
+            return None;
+        }
+        Some(((*passwd).pw_uid, (*passwd).pw_gid))
+    }
+}
+
+/// Resolve a group name to its gid.
+fn group_id(group: &str) -> Option<libc::gid_t> {
+    let name = CString::new(group).ok()?;
+    // SAFETY: `name` is a valid C string. `getgrnam(3)` returns a pointer to a static buffer or
+    // null; the field is read immediately and the pointer is not retained.
+    unsafe {
+        let grp = libc::getgrnam(name.as_ptr());
+        if grp.is_null() {
+            log::warn!("upgrade socket: group {group} not found, ignoring");
+            return None;
+        }
+        Some((*grp).gr_gid)
+    }
+}
+
+/// Read the uid of the peer connected to `fd` via `SO_PEERCRED`.
+#[cfg(target_os = "linux")]
+fn peer_uid(fd: RawFd) -> Result<libc::uid_t, Error> {
+    // SAFETY: `ucred` is a plain struct of integers, so an all-zero value is valid.
+    let mut cred: libc::ucred = unsafe { std::mem::zeroed() };
+    let mut len = std::mem::size_of::<libc::ucred>() as libc::socklen_t;
+    // SAFETY: `cred` and `len` are valid, correctly sized out-params for SO_PEERCRED on a
+    // connected Unix domain socket. Errors are reported through the return value.
+    let ret = unsafe {
+        libc::getsockopt(
+            fd,
+            libc::SOL_SOCKET,
+            libc::SO_PEERCRED,
+            &mut cred as *mut libc::ucred as *mut libc::c_void,
+            &mut len,
+        )
+    };
+    if ret != 0 {
+        return Err(Errno::last());
+    }
+    Ok(cred.uid)
+}
 
 /// Container for open file descriptors and their associated bind addresses.
 pub struct Fds {
@@ -67,22 +193,22 @@ impl Fds {
         }
     }
 
-    pub fn send_to_sock<P>(&self, path: &P) -> Result<usize, Error>
+    pub fn send_to_sock<P>(&self, path: &P, peers: &UpgradeSockPeers) -> Result<usize, Error>
     where
         P: ?Sized + NixPath + std::fmt::Display,
     {
         let (vec_key, vec_fds) = self.serialize();
         let mut ser_buf: [u8; 2048] = [0; 2048];
         let ser_key_size = serialize_vec_string(&vec_key, &mut ser_buf);
-        send_fds_to(vec_fds, &ser_buf[..ser_key_size], path, None)
+        send_fds_to(vec_fds, &ser_buf[..ser_key_size], path, None, peers)
     }
 
-    pub fn get_from_sock<P>(&mut self, path: &P) -> Result<(), Error>
+    pub fn get_from_sock<P>(&mut self, path: &P, peers: &UpgradeSockPeers) -> Result<(), Error>
     where
         P: ?Sized + NixPath + std::fmt::Display,
     {
         let mut de_buf: [u8; 2048] = [0; 2048];
-        let (fds, bytes) = get_fds_from(path, &mut de_buf, None)?;
+        let (fds, bytes) = get_fds_from(path, &mut de_buf, None, peers)?;
         let keys = deserialize_vec_string(&de_buf[..bytes])?;
         self.deserialize(keys, fds);
         Ok(())
@@ -107,6 +233,7 @@ pub fn get_fds_from<P>(
     path: &P,
     payload: &mut [u8],
     max_retry: Option<usize>,
+    peers: &UpgradeSockPeers,
 ) -> Result<(Vec<RawFd>, usize), Error>
 where
     P: ?Sized + NixPath + std::fmt::Display,
@@ -122,6 +249,12 @@ where
     )
     .unwrap();
     let unix_addr = UnixAddr::new(path).unwrap();
+    // Never take over a socket left behind by someone we don't trust: it may be a socket (or
+    // symlink) planted by a local user trying to get the old process to hand its listeners to it.
+    if let Err(e) = check_existing_sock_owner(path, peers) {
+        let _ = nix::unistd::close(listen_fd);
+        return Err(e);
+    }
     // clean up old sock
     match nix::unistd::unlink(path) {
         Ok(()) => {
@@ -133,19 +266,37 @@ where
             // TODO: warn if exist but not able to unlink
         }
     };
-    socket::bind(listen_fd.as_raw_fd(), &unix_addr).unwrap();
 
-    /* sock is created before we change user, need to give permission */
-    stat::fchmodat(
-        // SAFETY: AT_FDCWD is a well-defined POSIX sentinel constant used by *at() syscalls
-        // to indicate the current working directory. It is not a real file descriptor and does
-        // not require ownership or lifetime guarantees.
-        unsafe { BorrowedFd::borrow_raw(libc::AT_FDCWD) },
-        path,
-        stat::Mode::from_bits_truncate(0o666),
-        stat::FchmodatFlags::FollowSymlink,
-    )
-    .unwrap();
+    /* The sock may be created before we change user, so the service user needs to be able to
+    connect to it. Restrict the permissions via umask so that the socket is never, not even
+    briefly, reachable by other local users, then hand it to the service user/group. */
+    let prev_umask = stat::umask(stat::Mode::from_bits_truncate(0o777 & !peers.sock_mode()));
+    let bind_result = socket::bind(listen_fd.as_raw_fd(), &unix_addr);
+    stat::umask(prev_umask);
+    bind_result.unwrap();
+
+    if let Some((uid, gid)) = peers.owner {
+        // SAFETY: `path` is a valid C string for the duration of the call and the ids are plain
+        // integers. Errors are reported through the return value.
+        let ret = path
+            .with_nix_path(|cstr| unsafe {
+                libc::fchownat(
+                    libc::AT_FDCWD,
+                    cstr.as_ptr(),
+                    uid,
+                    gid,
+                    libc::AT_SYMLINK_NOFOLLOW,
+                )
+            })
+            .unwrap();
+        if ret != 0 {
+            let e = Errno::last();
+            error!("Unable to chown upgrade sock {path} to {uid}:{gid}: {e}");
+            let _ = nix::unistd::close(listen_fd);
+            let _ = nix::unistd::unlink(path);
+            return Err(e);
+        }
+    }
 
     socket::listen(
         &listen_fd,
@@ -153,7 +304,7 @@ where
     )
     .unwrap();
 
-    let fd = match accept_with_retry_timeout(listen_fd.as_raw_fd(), max_retry) {
+    let fd = match accept_with_retry_timeout(listen_fd.as_raw_fd(), max_retry, peers) {
         Ok(fd) => fd,
         Err(e) => {
             error!("Giving up reading socket from: {path}, error: {e:?}");
@@ -192,11 +343,37 @@ where
     Ok((fds, msg.bytes))
 }
 
+/// Reject a leftover socket at `path` that is not owned by a trusted uid.
+#[cfg(target_os = "linux")]
+fn check_existing_sock_owner<P>(path: &P, peers: &UpgradeSockPeers) -> Result<(), Error>
+where
+    P: ?Sized + NixPath + std::fmt::Display,
+{
+    match stat::lstat(path) {
+        Ok(file_stat) => {
+            if peers.allows(file_stat.st_uid) {
+                Ok(())
+            } else {
+                error!(
+                    "Refusing to use upgrade sock {path}: existing file is owned by \
+                     untrusted uid {}",
+                    file_stat.st_uid
+                );
+                Err(Errno::EPERM)
+            }
+        }
+        // Normal if the file does not exist
+        Err(Errno::ENOENT) => Ok(()),
+        Err(e) => Err(e),
+    }
+}
+
 #[cfg(not(target_os = "linux"))]
 pub fn get_fds_from<P>(
     _path: &P,
     _payload: &mut [u8],
     _max_retry: Option<usize>,
+    _peers: &UpgradeSockPeers,
 ) -> Result<(Vec<RawFd>, usize), Error>
 where
     P: ?Sized + NixPath + std::fmt::Display,
@@ -211,11 +388,34 @@ const MAX_RETRY: usize = 5;
 const RETRY_INTERVAL: time::Duration = time::Duration::from_secs(1);
 
 #[cfg(target_os = "linux")]
-fn accept_with_retry_timeout(listen_fd: i32, max_retry: usize) -> Result<i32, Error> {
+fn accept_with_retry_timeout(
+    listen_fd: i32,
+    max_retry: usize,
+    peers: &UpgradeSockPeers,
+) -> Result<i32, Error> {
     let mut retried = 0;
     loop {
         match socket::accept(listen_fd) {
-            Ok(fd) => return Ok(fd),
+            Ok(fd) => match peer_uid(fd) {
+                Ok(uid) if peers.allows(uid) => return Ok(fd),
+                Ok(uid) => {
+                    // an untrusted peer must not be able to install its own fds as our
+                    // listeners: drop it and keep waiting for the old process
+                    error!("Rejecting socket transfer from untrusted peer uid {uid}");
+                    // SAFETY: `fd` was just returned by accept(2) and is not used again.
+                    let _ = unsafe { libc::close(fd) };
+                    if retried > max_retry {
+                        return Err(Errno::EPERM);
+                    }
+                    retried += 1;
+                }
+                Err(e) => {
+                    error!("Unable to read peer credentials of socket transfer: {e}");
+                    // SAFETY: `fd` was just returned by accept(2) and is not used again.
+                    let _ = unsafe { libc::close(fd) };
+                    return Err(e);
+                }
+            },
             Err(e) => {
                 if retried > max_retry {
                     return Err(e);
@@ -244,6 +444,7 @@ pub fn send_fds_to<P>(
     payload: &[u8],
     path: &P,
     max_retry: Option<usize>,
+    peers: &UpgradeSockPeers,
 ) -> Result<usize, Error>
 where
     P: ?Sized + NixPath + std::fmt::Display,
@@ -301,6 +502,20 @@ where
         }
     };
 
+    // Only hand the listening sockets to a process we trust: whoever is listening on the
+    // configured path may well be a local user who squatted it before the new process started.
+    let conn_result = conn_result.and_then(|c| match peer_uid(send_fd.as_raw_fd()) {
+        Ok(uid) if peers.allows(uid) => Ok(c),
+        Ok(uid) => {
+            error!("Refusing to send listener sockets to untrusted peer uid {uid} on {path}");
+            Err(Errno::EPERM)
+        }
+        Err(e) => {
+            error!("Unable to read peer credentials of {path}: {e}");
+            Err(e)
+        }
+    });
+
     let result = match conn_result {
         Ok(_) => {
             let io_vec = [IoSlice::new(payload); 1];
@@ -350,6 +565,7 @@ pub fn send_fds_to<P>(
     _payload: &[u8],
     _path: &P,
     _max_retry: Option<usize>,
+    _peers: &UpgradeSockPeers,
 ) -> Result<usize, Error>
 where
     P: ?Sized + NixPath + std::fmt::Display,
@@ -421,8 +637,13 @@ mod tests {
         // receiver need to start in another thread since it is blocking
         let child = thread::spawn(move || {
             let mut buf: [u8; 32] = [0; 32];
-            let (fds, bytes) =
-                get_fds_from("/tmp/pingora_fds_receive.sock", &mut buf, None).unwrap();
+            let (fds, bytes) = get_fds_from(
+                "/tmp/pingora_fds_receive.sock",
+                &mut buf,
+                None,
+                &UpgradeSockPeers::default(),
+            )
+            .unwrap();
             debug!("{:?}", fds);
             assert_eq!(1, fds.len());
             assert_eq!(32, bytes);
@@ -432,7 +653,13 @@ mod tests {
 
         let fds = vec![dumb_fd.as_raw_fd()];
         let buf: [u8; 128] = [1; 128];
-        match send_fds_to(fds, &buf, "/tmp/pingora_fds_receive.sock", None) {
+        match send_fds_to(
+            fds,
+            &buf,
+            "/tmp/pingora_fds_receive.sock",
+            None,
+            &UpgradeSockPeers::default(),
+        ) {
             Ok(sent) => {
                 assert!(sent > 0);
             }
@@ -470,14 +697,85 @@ mod tests {
 
         let child = thread::spawn(move || {
             let mut fds2 = Fds::new();
-            fds2.get_from_sock("/tmp/pingora_fds_receive2.sock")
-                .unwrap();
+            fds2.get_from_sock(
+                "/tmp/pingora_fds_receive2.sock",
+                &UpgradeSockPeers::default(),
+            )
+            .unwrap();
             assert!(*fds2.get(&key1).unwrap() > 0);
             assert!(*fds2.get(&key2).unwrap() > 0);
         });
 
-        fds.send_to_sock("/tmp/pingora_fds_receive2.sock").unwrap();
+        fds.send_to_sock(
+            "/tmp/pingora_fds_receive2.sock",
+            &UpgradeSockPeers::default(),
+        )
+        .unwrap();
         child.join().unwrap();
+    }
+
+    #[test]
+    fn test_default_peers_only_trust_self_and_root() {
+        init_log();
+        let peers = UpgradeSockPeers::default();
+        assert!(peers.allows(current_uid()));
+        assert!(peers.allows(0));
+        assert!(!peers.allows(current_uid() + 4242));
+        assert_eq!(peers.sock_mode(), 0o600);
+    }
+
+    #[test]
+    fn test_upgrade_sock_is_not_accessible_to_others() {
+        init_log();
+        const PATH: &str = "/tmp/pingora_fds_perm.sock";
+
+        let child = thread::spawn(|| {
+            let mut buf: [u8; 32] = [0; 32];
+            get_fds_from(PATH, &mut buf, Some(2), &UpgradeSockPeers::default())
+        });
+
+        let mut mode = None;
+        for _ in 0..60 {
+            if let Ok(file_stat) = stat::lstat(PATH) {
+                mode = Some(file_stat.st_mode & 0o777);
+                break;
+            }
+            thread::sleep(time::Duration::from_millis(50));
+        }
+        assert_eq!(mode, Some(0o600));
+        assert!(child.join().unwrap().is_err());
+    }
+
+    #[test]
+    fn test_untrusted_peers_cannot_exchange_fds() {
+        init_log();
+        const PATH: &str = "/tmp/pingora_fds_untrusted.sock";
+        // neither side accepts the other's uid
+        let peers = UpgradeSockPeers {
+            uids: vec![current_uid() + 4242],
+            owner: None,
+        };
+
+        let receiver_peers = peers.clone();
+        let child = thread::spawn(move || {
+            let mut buf: [u8; 32] = [0; 32];
+            // outlives the sender's connect retries so that it is the peer check, not a
+            // timeout, that fails the exchange
+            get_fds_from(PATH, &mut buf, Some(3), &receiver_peers)
+        });
+
+        let dumb_fd = socket::socket(
+            AddressFamily::Unix,
+            SockType::Stream,
+            SockFlag::empty(),
+            None,
+        )
+        .unwrap();
+        let buf: [u8; 32] = [1; 32];
+        let sent = send_fds_to(vec![dumb_fd.as_raw_fd()], &buf, PATH, Some(3), &peers);
+
+        assert_eq!(sent.unwrap_err(), Errno::EPERM);
+        assert!(child.join().unwrap().is_err());
     }
 
     #[test]
@@ -498,7 +796,13 @@ mod tests {
 
         // Try to send with a custom max_retries of 2
         let start = Instant::now();
-        let result = send_fds_to(fds, &buf, "/tmp/pingora_test_config_send.sock", Some(2));
+        let result = send_fds_to(
+            fds,
+            &buf,
+            "/tmp/pingora_test_config_send.sock",
+            Some(2),
+            &UpgradeSockPeers::default(),
+        );
         let elapsed = start.elapsed();
 
         // Should fail after 2 retries with RETRY_INTERVAL (1 second) between each
@@ -525,7 +829,12 @@ mod tests {
 
         // Try to receive with a custom max_retries of 2
         let start = Instant::now();
-        let result = get_fds_from("/tmp/pingora_test_config_receive.sock", &mut buf, Some(2));
+        let result = get_fds_from(
+            "/tmp/pingora_test_config_receive.sock",
+            &mut buf,
+            Some(2),
+            &UpgradeSockPeers::default(),
+        );
         let elapsed = start.elapsed();
 
         // Should fail after 2 retries with RETRY_INTERVAL (1 second) between each
