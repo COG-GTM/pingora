@@ -222,6 +222,80 @@ pub enum H2Accept {
     Rejected,
 }
 
+/// Split an authority (or `Host` header value) into its host and optional port.
+///
+/// Returns `None` when the value cannot be parsed, which callers treat as a
+/// mismatch. An empty port (trailing colon) is reported as no port, matching how
+/// such values are normalized before being sent upstream.
+fn split_host_port(value: &str) -> Option<(&str, Option<&str>)> {
+    let (host, rest) = if let Some(rest) = value.strip_prefix('[') {
+        // IPv6 literal, e.g. [::1]:8080
+        let end = rest.find(']')?;
+        (&rest[..end], &rest[end + 1..])
+    } else if let Some((host, _)) = value.rsplit_once(':') {
+        if host.contains(':') {
+            // unbracketed IPv6 literal or otherwise malformed
+            return None;
+        }
+        (host, &value[host.len()..])
+    } else {
+        (value, "")
+    };
+    let port = match rest {
+        "" | ":" => None,
+        rest => Some(rest.strip_prefix(':')?),
+    };
+    Some((host, port))
+}
+
+/// The port implied by `scheme` when the host carries no explicit port.
+fn default_port(scheme: Option<&str>) -> Option<&'static str> {
+    match scheme {
+        Some("http") => Some("80"),
+        Some("https") => Some("443"),
+        _ => None,
+    }
+}
+
+/// Returns `true` if the request carries a `Host` header that cannot be
+/// reconciled with the `:authority` pseudo-header (RFC 9113 §8.3.1).
+///
+/// Requests without a `Host` header, and requests without an `:authority` (where
+/// `Host` is the only source of the host), are left alone. A request with more
+/// than one `Host` header, an unparsable value, or userinfo in `:authority`
+/// (forbidden by RFC 9113 §8.3.1) can never be reconciled.
+fn host_authority_mismatch(req: &RequestHeader) -> bool {
+    let mut hosts = req.headers.get_all(header::HOST).iter();
+    let Some(host) = hosts.next() else {
+        return false;
+    };
+    if hosts.next().is_some() {
+        return true;
+    }
+    let Some(authority) = req.uri.authority() else {
+        return false;
+    };
+    let authority = authority.as_str();
+    if authority.contains('@') {
+        return true;
+    }
+    let Ok(host) = host.to_str() else {
+        return true;
+    };
+    let (Some((authority_host, authority_port)), Some((host_host, host_port))) =
+        (split_host_port(authority), split_host_port(host))
+    else {
+        return true;
+    };
+    if !authority_host.eq_ignore_ascii_case(host_host) {
+        return true;
+    }
+    let scheme = req.uri.scheme_str();
+    let authority_port = authority_port.or_else(|| default_port(scheme));
+    let host_port = host_port.or_else(|| default_port(scheme));
+    authority_port != host_port
+}
+
 impl HttpSession {
     /// Create a new [`HttpSession`] from the HTTP/2 connection.
     /// This function returns a new HTTP/2 session when the provided HTTP/2 connection, `conn`,
@@ -264,6 +338,17 @@ impl HttpSession {
         // stream so sibling streams on the connection are unaffected.
         if request_target_has_forbidden_byte(request_header.raw_path()) {
             debug!("Rejecting H2 request: forbidden delimiter byte in request target");
+            send_response.send_reset(h2::Reason::PROTOCOL_ERROR);
+            return Ok(Some(H2Accept::Rejected));
+        }
+
+        // RFC 9113 §8.3.1: an intermediary that receives both `:authority` and
+        // `Host` must ensure that they agree, otherwise the host the proxy
+        // routes, authorizes, logs and caches on (`:authority`, which populates
+        // the URI) may differ from the host the upstream ends up seeing (which
+        // is derived from `Host`).
+        if host_authority_mismatch(&request_header) {
+            debug!("Rejecting H2 request: Host header does not match :authority");
             send_response.send_reset(h2::Reason::PROTOCOL_ERROR);
             return Ok(Some(H2Accept::Rejected));
         }
@@ -887,6 +972,143 @@ mod test {
             assert!(
                 matches!(accepted, Some(H2Accept::Rejected)),
                 "request with forbidden byte in target was not rejected"
+            );
+        });
+
+        client.await.unwrap();
+        server.await.unwrap();
+    }
+
+    fn req_with_host(uri: &str, hosts: &[&str]) -> RequestHeader {
+        let mut req = RequestHeader::build(Method::GET, uri.as_bytes(), None).unwrap();
+        for host in hosts {
+            req.append_header(header::HOST, *host).unwrap();
+        }
+        req
+    }
+
+    #[test]
+    fn test_host_authority_reconciliation() {
+        // no Host header, or no authority: nothing to reconcile
+        assert!(!host_authority_mismatch(&req_with_host(
+            "https://www.example.com/",
+            &[]
+        )));
+        assert!(!host_authority_mismatch(&req_with_host(
+            "/",
+            &["www.example.com"]
+        )));
+
+        // matching, including case and default ports
+        assert!(!host_authority_mismatch(&req_with_host(
+            "https://www.example.com/",
+            &["www.example.com"]
+        )));
+        assert!(!host_authority_mismatch(&req_with_host(
+            "https://www.example.com/",
+            &["WWW.Example.CoM"]
+        )));
+        assert!(!host_authority_mismatch(&req_with_host(
+            "https://www.example.com/",
+            &["www.example.com:443"]
+        )));
+        assert!(!host_authority_mismatch(&req_with_host(
+            "http://www.example.com:80/",
+            &["www.example.com"]
+        )));
+        assert!(!host_authority_mismatch(&req_with_host(
+            "https://www.example.com:8443/",
+            &["www.example.com:8443"]
+        )));
+        assert!(!host_authority_mismatch(&req_with_host(
+            "https://[::1]:443/",
+            &["[::1]"]
+        )));
+
+        // mismatching host, port, or an unreconcilable request
+        assert!(host_authority_mismatch(&req_with_host(
+            "https://www.example.com/",
+            &["evil.example.net"]
+        )));
+        assert!(host_authority_mismatch(&req_with_host(
+            "https://www.example.com/",
+            &["www.example.com:8443"]
+        )));
+        assert!(host_authority_mismatch(&req_with_host(
+            "http://www.example.com/",
+            &["www.example.com:443"]
+        )));
+        assert!(host_authority_mismatch(&req_with_host(
+            "https://www.example.com/",
+            &["www.example.com.evil.net"]
+        )));
+        assert!(host_authority_mismatch(&req_with_host(
+            "https://www.example.com/",
+            &["www.example.com", "evil.example.net"]
+        )));
+        assert!(host_authority_mismatch(&req_with_host(
+            "https://[::1]/",
+            &["::1"]
+        )));
+    }
+
+    #[test]
+    fn test_split_host_port() {
+        assert_eq!(split_host_port("example.com"), Some(("example.com", None)));
+        assert_eq!(split_host_port("example.com:"), Some(("example.com", None)));
+        assert_eq!(
+            split_host_port("example.com:8080"),
+            Some(("example.com", Some("8080")))
+        );
+        assert_eq!(split_host_port("[::1]"), Some(("::1", None)));
+        assert_eq!(split_host_port("[::1]:8080"), Some(("::1", Some("8080"))));
+        assert_eq!(split_host_port("::1"), None);
+        assert_eq!(split_host_port("[::1"), None);
+    }
+
+    #[tokio::test]
+    async fn test_server_rejects_host_authority_mismatch() {
+        // A downstream H2 request that carries both `:authority` and a
+        // conflicting `Host` must be reset instead of proxied, otherwise the
+        // upstream would see the attacker's Host while routing/logging used the
+        // authority.
+        let (client, server) = duplex(65536);
+
+        let client = tokio::spawn(async move {
+            let (h2, connection) = h2::client::handshake(client).await.unwrap();
+            tokio::spawn(async move {
+                let _ = connection.await;
+            });
+
+            let mut h2 = h2.ready().await.unwrap();
+
+            let mut request = Request::builder()
+                .method(Method::GET)
+                .uri("https://www.example.com/")
+                .body(())
+                .unwrap();
+            request
+                .headers_mut()
+                .insert(header::HOST, HeaderValue::from_static("evil.example.net"));
+
+            let (response, _) = h2.send_request(request, true).unwrap();
+            // The stream must be rejected (reset), not answered.
+            assert!(response.await.is_err());
+        });
+
+        let server = tokio::spawn(async move {
+            let mut connection = handshake(Box::new(server), None).await.unwrap();
+            let digest = Arc::new(Digest::default());
+            let accepted = timeout(
+                Duration::from_secs(1),
+                HttpSession::from_h2_conn(&mut connection, digest),
+            )
+            .await
+            .expect("from_h2_conn hung: the offending stream was not rejected")
+            .expect("from_h2_conn returned an error");
+            assert!(
+                matches!(accepted, Some(H2Accept::Rejected)),
+                "request with conflicting Host header was not rejected"
             );
         });
 
